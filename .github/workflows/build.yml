@@ -1,0 +1,105 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.15.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CONFIGURATION: Release
+  REFASM_VERSION: 1.0.3
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v4
+
+      - name: Restore NuGet packages
+        run: nuget restore gMKVExtractGUI.sln -PackagesDirectory packages
+
+      # The runner images no longer ship the .NET Framework 4.0 targeting pack,
+      # so pull the official reference assemblies from NuGet instead.
+      - name: Get .NET Framework 4.0 reference assemblies
+        shell: pwsh
+        run: |
+          nuget install Microsoft.NETFramework.ReferenceAssemblies.net40 -Version $env:REFASM_VERSION -OutputDirectory refasm
+          $root = Resolve-Path "refasm/Microsoft.NETFramework.ReferenceAssemblies.net40.$env:REFASM_VERSION/build"
+          "REFASM_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build gMKVExtractGUI
+        run: >
+          msbuild src\gMKVExtractGUI\gMKVExtractGUI.csproj
+          /m /nologo /v:minimal
+          /p:Configuration=${{ env.CONFIGURATION }}
+          /p:Platform=AnyCPU
+          "/p:TargetFrameworkRootPath=${{ env.REFASM_ROOT }}"
+
+      - name: Build Translator Console
+        run: >
+          msbuild src\gMKVToolNix.Translator.Console\gMKVToolNix.Translator.Console.csproj
+          /m /nologo /v:minimal
+          /p:Configuration=${{ env.CONFIGURATION }}
+          /p:Platform=AnyCPU
+          "/p:TargetFrameworkRootPath=${{ env.REFASM_ROOT }}"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist"
+          New-Item -ItemType Directory -Force -Path "$out/gMKVExtractGUI", "$out/Translator" | Out-Null
+
+          # GUI
+          $gui = "src/gMKVExtractGUI/bin/$env:CONFIGURATION"
+          Copy-Item "$gui/*.exe", "$gui/*.exe.config", "$gui/*.dll" -Destination "$out/gMKVExtractGUI"
+          # Ship every locale file (some are not listed in the .csproj)
+          Copy-Item "src/gMKVExtractGUI/gmkvextract-*.json" -Destination "$out/gMKVExtractGUI"
+          Copy-Item LICENSE, README.md -Destination "$out/gMKVExtractGUI"
+
+          # Translator console
+          $tr = "src/gMKVToolNix.Translator.Console/bin/$env:CONFIGURATION"
+          Copy-Item "$tr/*.exe", "$tr/*.exe.config", "$tr/*.dll" -Destination "$out/Translator" -ErrorAction SilentlyContinue
+          Copy-Item "src/gMKVToolNix.Translator.Console/README.md", LICENSE -Destination "$out/Translator"
+
+          Compress-Archive -Path "$out/gMKVExtractGUI/*" -DestinationPath "gMKVExtractGUI.zip" -Force
+          Compress-Archive -Path "$out/Translator/*" -DestinationPath "gMKVToolNix.Translator.Console.zip" -Force
+          Get-ChildItem *.zip
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: gMKVExtractGUI
+          path: |
+            gMKVExtractGUI.zip
+            gMKVToolNix.Translator.Console.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: gMKVExtractGUI ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            gMKVExtractGUI.zip
+            gMKVToolNix.Translator.Console.zip
